@@ -1,0 +1,921 @@
+\documentclass[11pt,a4paper]{article}
+
+% ---------------------------------------------------------------
+% Paquetes
+% ---------------------------------------------------------------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[spanish,es-nodecimaldot,es-tabla]{babel}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{amsmath,amssymb}
+\usepackage{float}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{../figuras/}}
+\setlength{\parskip}{4pt}
+\renewcommand{\arraystretch}{1.15}
+
+\newcommand{\code}[1]{\texttt{#1}}
+
+% ---------------------------------------------------------------
+% Título
+% ---------------------------------------------------------------
+\title{\textbf{Localización de manzanas en el árbol con técnicas clásicas de visión por computador}\\[4pt]
+\large Proyecto final de Visión por Computador I}
+\author{%
+\begin{tabular}{c@{\hspace{2.5cm}}c}
+Alejandro López Payá & Paulino Sanchiz Martínez\\
+\small\texttt{alp121@alu.ua.es} & \small\texttt{psm121@alu.ua.es}
+\end{tabular}\\[10pt]
+\small Grado en Ingeniería en Inteligencia Artificial --- Universidad de Alicante}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+\noindent
+En este proyecto se desarrolla un sistema de visión que localiza las manzanas del árbol situado frente a un robot de cosecha y devuelve una máscara binaria con los píxeles de fruta. El robot puede pedir las manzanas verdes, las rojas o ambas. Solo se han usado técnicas clásicas estudiadas en la asignatura. Se comparan dos sistemas. El Pipeline 1 evalúa 27 técnicas de segmentación del temario con una misma limpieza morfológica y elige la mejor por validación cruzada. El Pipeline 2 está pensado para el robot: combina una señal amarilla en el canal b de Lab, una señal roja en el canal a y la asignación de un color a cada región, y deja abierta una tercera etapa con un clasificador de regiones.
+
+Todas las decisiones se toman con validación cruzada de 5 pliegues sobre las 100 fotos de train, agrupadas en bloques de fotos consecutivas. El test de 30 fotos se evalúa una sola vez al final. En test, el Pipeline 1 con la técnica \textit{Lab a o b} obtiene un Dice de 0.463 y el Pipeline 2, de 0.509. La diferencia emparejada es de +0.046 con intervalo bootstrap del 95\,\% [0.028, 0.065]. La señal roja es lo que más aporta: añadirla sube el Dice en +0.430. Ningún clasificador de regiones resiste el cambio de tipo de árbol. El mejor en validación cruzada (KNN, 0.665) cae a 0.007 al validar entre escenas, y en test habría restado 0.175 de Dice. Por eso el Pipeline 2 final no usa clasificador. También se probaron cinco mejoras para el conteo y los falsos positivos, y ninguna supera el criterio de adopción.
+
+\medskip
+\end{abstract}
+
+\newpage
+{\small\setlength{\parskip}{0pt}\tableofcontents}
+\newpage
+
+% ===============================================================
+\section{Introducción}
+% ===============================================================
+
+El sector agrícola sufre escasez de mano de obra cualificada y un aumento de los costes laborales. Por eso se han automatizado muchas operaciones, incluida la cosecha. Un robot recolector necesita saber dónde están las manzanas antes de poder recogerlas. En este proyecto el robot se coloca frente a un manzano, toma una foto y el sistema de visión debe devolver una máscara binaria con los píxeles de manzana. Además, el robot puede pedir un tipo concreto de fruta: las verdes, las rojas o ambas.
+
+El enunciado limita el problema a técnicas tradicionales de visión por computador estudiadas en la asignatura. Esto excluye cualquier red neuronal. Las técnicas usadas proceden de los temas 2 a 7: espacios de color, filtrado y morfología, bordes y Hough, umbralización, segmentación por regiones, agrupamiento, descriptores y clasificadores clásicos.
+
+\subsection{Dificultades del problema}
+
+\begin{itemize}[leftmargin=*]
+  \item La fruta ocupa muy poca imagen, en torno al 2.7\,\% de los píxeles, y está rodeada de hojas, ramas, cielo y suelo.
+  \item Hay dos tipos de árbol. Uno tiene manzanas amarillo-verdosas, de un color muy parecido al de las hojas iluminadas. El otro tiene manzanas amarillo-anaranjadas y rojas.
+  \item Solo se anota el árbol de delante. Las manzanas de los árboles del fondo cuentan como fondo aunque se vean en la foto.
+  \item Las hojas tapan parte de muchas manzanas y la iluminación cambia de una foto a otra.
+\end{itemize}
+
+\subsection{Sistemas que se comparan}
+
+Se construyen dos sistemas con objetivos distintos (Tabla~\ref{tab:sistemas}). El Pipeline 1 responde a la pregunta de qué técnica general del temario detecta mejor la fruta. El Pipeline 2 está diseñado para el robot: además de detectar la fruta, asigna un color a cada manzana y puede obedecer la orden que recibe.
+
+\begin{table}[H]
+\centering
+\caption{Sistemas comparados.}
+\label{tab:sistemas}
+\small
+\begin{tabularx}{\textwidth}{@{}lXXX@{}}
+\toprule
+Sistema & Entrada & Salida & Idea \\
+\midrule
+Pipeline 1 · Detección general & Foto BGR y método de segmentación & Máscara binaria de fruta & Una técnica del temario seguida de una limpieza morfológica común. Se comparan 27 técnicas. \\
+Pipeline 2 · Detección por color & Foto BGR, orden (\code{verdes}, \code{rojas} o \code{ambas}) y, opcionalmente, tipo de escena & Máscara de verdes, de rojas o de ambas & Señal amarilla, señal roja con color asignado a cada región y, si la validación lo justifica, un clasificador de regiones. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+El resto de la memoria se organiza así. La Sección~\ref{sec:datos} describe los datos y el protocolo de evaluación. La Sección~\ref{sec:color} analiza qué canales de color separan la fruta. Las Secciones~\ref{sec:p1} y~\ref{sec:p2} presentan los dos pipelines y su ajuste. La Sección~\ref{sec:test} da los resultados en test y la Sección~\ref{sec:comparacion} compara los dos pipelines. La Sección~\ref{sec:mejoras} recoge las mejoras probadas sin éxito, la Sección~\ref{sec:ordenes} muestra las órdenes del robot y la Sección~\ref{sec:conclusiones} cierra con las conclusiones y los límites.
+
+% ===============================================================
+\section{Datos y protocolo de evaluación}
+\label{sec:datos}
+% ===============================================================
+
+\subsection{Conjuntos de datos}
+
+Se trabaja con dos conjuntos de fotos con su máscara anotada a mano. Las máscaras marcan únicamente las manzanas del árbol situado frente al robot.
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Train}: las 100 fotos de \code{dataset\_manzanas/} (\code{img\_000}--\code{img\_099}). Con ellas se eligen todos los parámetros y modelos.
+  \item \textbf{Test}: las 30 fotos de \code{dataset\_test/} (\code{img\_150}--\code{img\_179}). Se evalúan una sola vez, al final, con todo ya fijado. Sus máscaras solo sirven para medir y para explicar errores.
+\end{itemize}
+
+Antes de usar los datos se comprueba que cada foto tiene su máscara con el mismo nombre, que las fotos tienen tres canales y el mismo tamaño y que las máscaras son binarias. También se calcula una huella (hash) de cada foto para garantizar que ninguna foto de test aparece en train.
+
+El tipo de escena de las fotos de train se ha etiquetado de forma visual, foto a foto. Las fotos \code{img\_000}--\code{img\_065} contienen fruta amarillo-verdosa (\code{solo\_verdes}) y las \code{img\_066}--\code{img\_099}, fruta amarillo-anaranjada y roja (\code{mixta}). Estas etiquetas solo se usan para formar los pliegues, para medir qué aporta conocer la escena y para la validación entre escenas de la Etapa 3. Una auditoría automática compara cada etiqueta con la señal roja de la fruta anotada y no encuentra ninguna foto dudosa.
+
+Al mirar las fotos de test se distinguen dos grupos. El grupo A (\code{img\_150}--\code{img\_165}) es del mismo tipo de árbol que las fotos mixtas de train. El grupo B (\code{img\_166}--\code{img\_179}) procede de otra plantación, con árboles en espaldera, manzana roja oscura en sombra y muchas manzanas caídas al suelo. Esta división solo se usa para desglosar los resultados. La Figura~\ref{fig:datos} muestra un ejemplo de cada tipo.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{01_ejemplos_datos.png}
+\caption{Una foto de cada tipo: train \code{solo\_verdes}, train \code{mixta}, test A y test B. Debajo, la misma foto con el contorno de la fruta anotada en amarillo.}
+\label{fig:datos}
+\end{figure}
+
+\subsection{Validación cruzada por bloques}
+
+Las fotos con números consecutivos suelen mostrar el mismo árbol. Si dos fotos del mismo árbol quedaran una en entrenamiento y otra en validación, la validación sería optimista. Por eso las fotos se agrupan en bloques de 10 números consecutivos dentro de cada escena, y los bloques se reparten entre 5 pliegues sin partir ninguno. La Tabla~\ref{tab:pliegues} muestra el reparto.
+
+\begin{table}[H]
+\centering
+\caption{Fotos de cada grupo en cada pliegue de la validación cruzada y en el test.}
+\label{tab:pliegues}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Conjunto & \code{solo\_verdes} & \code{mixta} & Test A & Test B & Total \\
+\midrule
+Train · pliegue 1 & 20 & 10 & -- & -- & 30 \\
+Train · pliegue 2 & 20 & 4 & -- & -- & 24 \\
+Train · pliegue 3 & 6 & 10 & -- & -- & 16 \\
+Train · pliegue 4 & 10 & 10 & -- & -- & 20 \\
+Train · pliegue 5 & 10 & 0 & -- & -- & 10 \\
+Test & -- & -- & 16 & 14 & 30 \\
+\midrule
+Total & 66 & 34 & 16 & 14 & 130 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Los pliegues quedan desiguales porque los bloques tienen tamaños distintos al final de cada escena. Se aceptó este desequilibrio para no separar fotos del mismo árbol.
+
+\subsection{Métricas}
+
+Todas las métricas se calculan por foto y después se promedian, para que las fotos con mucha fruta no dominen el resultado. Sea $P$ el conjunto de píxeles predichos como fruta y $R$ el de píxeles anotados. La métrica principal es el coeficiente de Dice:
+\begin{equation}
+\text{Dice} = \frac{2\,|P \cap R|}{|P| + |R|}, \qquad \text{IoU} = \frac{|P \cap R|}{|P \cup R|}.
+\end{equation}
+El Dice vale 1 si las dos máscaras coinciden y 0 si no se solapan. Se completa con las métricas de la Tabla~\ref{tab:metricas}.
+
+\begin{table}[H]
+\centering
+\caption{Métricas usadas y pregunta a la que responde cada una.}
+\label{tab:metricas}
+\small
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Métrica & Qué responde \\
+\midrule
+Dice (principal) e IoU & ¿Cuánto se parecen la máscara predicha y la anotada? \\
+Precisión $= |P\cap R|/|P|$ & De lo marcado como fruta, ¿qué parte es fruta? \\
+Recall $= |P\cap R|/|R|$ & De la fruta anotada, ¿qué parte se recupera? \\
+F1 por objeto & ¿Se localizan las manzanas como regiones? Una región predicha y una anotada se emparejan si su IoU es al menos 0.5. \\
+Conteo: error y sesgo & ¿Cuántas regiones de más o de menos se detectan por foto? Error $=\overline{|N_\text{pred}-N_\text{ref}|}$ y sesgo $=\overline{N_\text{pred}-N_\text{ref}}$. Un sesgo negativo indica que se cuentan de menos. \\
+Fracción marcada & ¿Qué parte de la imagen se marca? Sirve para detectar máscaras degeneradas. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+El emparejamiento por objeto es uno a uno. Cada región conexa de la máscara predicha y de la anotada se trata como una posible manzana. Se calculan las IoU de todas las parejas, se empieza por la de mayor IoU y se acepta una pareja si su IoU es al menos 0.5; cada región solo puede emparejarse una vez. Las parejas aceptadas son aciertos, las regiones predichas sin pareja son falsos positivos y las anotadas sin pareja son fallos, y con ellos se calcula el F1. Esta métrica importa porque el robot no recoge píxeles, sino manzanas: una máscara con buen Dice puede tener mal F1 por objeto si funde varias manzanas en una región o parte una manzana en trozos.
+
+\subsection{Intervalos y criterio de relevancia}
+
+Con 30 fotos de test, una media sin incertidumbre dice poco. Por eso cada media va acompañada de un intervalo bootstrap del 95\,\% sobre fotos. Se remuestrean las $n$ fotos con reemplazo $B=2000$ veces y se toman los percentiles 2.5 y 97.5 de las medias:
+\begin{equation}
+\text{IC}_{95\%} = \left[\,q_{0.025}\big(\bar{x}^{*}_{1},\dots,\bar{x}^{*}_{B}\big),\; q_{0.975}\big(\bar{x}^{*}_{1},\dots,\bar{x}^{*}_{B}\big)\,\right].
+\end{equation}
+Para comparar dos sistemas se calcula la diferencia de Dice foto a foto y se aplica el mismo bootstrap a esas diferencias. Una diferencia se considera \emph{apreciable} si su intervalo no contiene el cero, y \emph{relevante} si además su media supera 0.01 de Dice. Este umbral evita adoptar cambios que mejoran el resultado en milésimas.
+
+% ===============================================================
+\section{Análisis de color}
+\label{sec:color}
+% ===============================================================
+
+Antes de segmentar se estudia qué canal de color separa mejor la fruta del fondo. Para cada canal de HSV y de Lab se acumula el histograma de los píxeles de fruta y de fondo de las fotos de train, y se busca el intervalo de valores que obtiene mayor Dice de píxeles. En OpenCV, Lab usa 8 bits: b mide el eje azul--amarillo y a el eje verde--rojo, y ambos valen 128 en el gris neutro. Antes de convertir, cada foto pasa por un filtro de mediana de $5\times5$.
+
+\begin{table}[H]
+\centering
+\caption{Mejor intervalo de cada canal y Dice de píxeles que obtiene en train.}
+\label{tab:canales}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Canal & Desde & Hasta & Dice de píxeles \\
+\midrule
+H & 29 & 31 & 0.317 \\
+S & 205 & 254 & 0.159 \\
+V & 248 & 255 & 0.241 \\
+L & 241 & 255 & 0.280 \\
+a & 107 & 112 & 0.128 \\
+\textbf{b} & \textbf{186} & \textbf{223} & \textbf{0.582} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+La Tabla~\ref{tab:canales} muestra que b es, con diferencia, el canal que mejor separa la fruta. Su mejor intervalo obtiene un Dice de 0.582, casi el doble que el segundo canal (H, 0.317). La Figura~\ref{fig:histogramas} lo explica: la fruta amarillo-verdosa tiene b alto y el follaje no. El canal a aislado rinde poco (0.128) porque la mayoría de la fruta de train es amarilla. Sin embargo, una manzana roja tiene b más bajo y a más alto, y por eso el Pipeline 2 añade una segunda señal sobre a. Los cortes definitivos no salen de esta tabla, sino de la validación cruzada de las Secciones~\ref{sec:p1} y~\ref{sec:p2}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{02_histogramas_color.png}
+\caption{Distribución de cada canal de HSV y Lab dentro de la fruta anotada y en el fondo. La banda sombreada es el intervalo de mayor Dice. Cuanto menos se solapan las dos curvas, mejor separa el canal.}
+\label{fig:histogramas}
+\end{figure}
+
+% ===============================================================
+\section{Pipeline 1: detección general}
+\label{sec:p1}
+% ===============================================================
+
+\subsection{Limpieza morfológica común}
+
+La máscara inicial que produce cualquier técnica tiene tres defectos típicos. Aparecen píxeles sueltos de hojas iluminadas que superan el corte de color. Los frutos quedan con huecos o partidos en varios trozos por las hojas y ramas que los tapan. Y el contorno del fruto se pierde, porque en el borde el color de la manzana se mezcla con la sombra y el follaje. Para corregirlos, todas las técnicas del Pipeline 1 pasan por la misma limpieza morfológica. Usar la misma para todas es una decisión deliberada: si cada técnica tuviera su propia limpieza, no se sabría si una diferencia de Dice viene de la técnica o de la limpieza.
+
+Todas las operaciones usan un elemento estructurante elíptico. Su forma se parece más a la de una manzana que la de un cuadrado y no deja esquinas rectas en los bordes de las regiones. La limpieza aplica cinco pasos en este orden:
+
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Apertura} (erosión seguida de dilatación). La erosión borra los grupos de píxeles más pequeños que el elemento estructurante, y la dilatación posterior devuelve su tamaño a las regiones que sobreviven. Así desaparece el ruido de píxeles sueltos sin encoger los frutos.
+  \item \textbf{Cierre} (dilatación seguida de erosión). Hace lo contrario que la apertura: rellena grietas estrechas dentro de una región y une fragmentos muy próximos de un mismo fruto, por ejemplo cuando lo cruza una ramita fina.
+  \item \textbf{Relleno de huecos}. Se añade un marco alrededor de la máscara y se inunda el fondo desde una esquina. Todo lo que la inundación no alcanza es un objeto o un hueco cerrado dentro de un objeto, y se marca como fruta. Esto completa las manzanas con brillos o con zonas de otro color en el centro, que el corte de color deja vacías.
+  \item \textbf{Filtro de área}. Se etiquetan las componentes conexas y se eliminan las que no llegan a un área mínima. Así caen los restos que la apertura no pudo borrar porque eran mayores que el elemento, pero demasiado pequeños para ser una manzana del árbol de delante.
+  \item \textbf{Dilatación final}. Recupera el borde del fruto que la segmentación no detectó y que la apertura pudo recortar. Sube el recall a cambio de marcar algo de fondo alrededor de cada fruto.
+\end{enumerate}
+
+El orden de los pasos importa. La apertura va antes que el cierre para que el cierre no una el ruido con los frutos. El filtro de área va después del relleno, porque un fruto con huecos tiene menos área de la real y podría eliminarse por error. La dilatación va al final para no agrandar regiones que después se van a descartar.
+
+Los parámetros se eligen por validación cruzada (Sección~\ref{sec:ajustep1}) y quedan en apertura 3, cierre 3, área mínima de 180 píxeles y dilatación 3. La Tabla~\ref{tab:parametros} muestra que la limpieza no es crítica dentro del rango probado: entre el mejor y el peor valor de apertura, cierre o área mínima hay como mucho 0.010 de Dice, y en la dilatación 0.019. Lo que sí importa es el corte de color: pasar de $b \geq 180$ a $b \geq 170$ hunde el Dice de 0.457 a 0.258, porque el corte empieza a aceptar hojas iluminadas que ninguna limpieza puede quitar.
+
+La Figura~\ref{fig:limpieza} aplica los cinco pasos uno tras otro sobre una foto de train. La apertura quita el ruido de hojas, el cierre y el relleno completan los frutos tapados por hojas, el filtro de área elimina los restos pequeños y la dilatación recupera el contorno. En esta foto el resultado alcanza un Dice de 0.711. El mapa de errores muestra que lo que queda sin detectar son sobre todo manzanas enteras que no superan el corte de color, mientras que el fondo marcado de más se reduce a una franja fina alrededor de algunos frutos.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{03_p1_limpieza_paso_a_paso.png}
+\caption{Limpieza común paso a paso sobre una foto de train. La última imagen compara el resultado con la fruta anotada: verde, acierto; naranja, fondo marcado como fruta; azul, fruta omitida.}
+\label{fig:limpieza}
+\end{figure}
+
+\subsection{Técnicas comparadas}
+
+Se implementan 27 técnicas del temario, agrupadas en seis familias (Tabla~\ref{tab:familias}). Las técnicas que necesitan aprender algo de los datos (agrupamientos, plantillas y P-tile) lo aprenden solo con las fotos de entrenamiento de cada pliegue, nunca con las de validación.
+
+\begin{table}[H]
+\centering
+\caption{Familias de técnicas del Pipeline 1.}
+\label{tab:familias}
+\small
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+Familia & Técnicas & Cómo proponen fruta \\
+\midrule
+Umbral de color & HSV; Lab b con mediana, sin suavizar, con gaussiano o con CLAHE; Lab a o b & Aceptan un rango de color. \textit{Lab a o b} acepta la señal amarilla o la roja. \\
+Umbral global & Otsu (gris y b), Multi-Otsu, umbral iterativo, Yanni--Horne, P-tile & Calculan un corte por foto a partir de su histograma. \\
+Umbral local & Niblack, Sauvola & Comparan cada píxel con la media y la desviación de su vecindad. \\
+Regiones & Histéresis, crecimiento desde semillas, división, unión, división y unión, watershed & Parten de semillas o bloques y crecen, dividen o unen zonas parecidas. \\
+Agrupamiento & K-means, Fuzzy C-means, GMM con EM, Mean Shift & Agrupan píxeles por color. Los grupos de fruta se eligen con las fotos de entrenamiento. \\
+Forma y plantillas & Hough (círculos), plantillas multiescala, MSER & Buscan círculos, recortes de manzana o regiones estables con color de fruta. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection*{Umbrales globales}
+
+Sea $p(g)$ la probabilidad del nivel $g$ en el histograma del canal b de una foto. El método de Otsu elige el corte que maximiza la varianza entre clases:
+\begin{equation}
+t^{*} = \arg\max_{t}\; \omega_0(t)\,\omega_1(t)\,\big[\mu_0(t)-\mu_1(t)\big]^2 ,
+\end{equation}
+donde $\omega_i$ y $\mu_i$ son el peso y la media de cada clase. Multi-Otsu extiende la idea a tres clases y se queda con el corte alto. El umbral iterativo parte del punto medio del rango ocupado y repite
+\begin{equation}
+T_{k+1} = \frac{\mu_{\text{bajo}}(T_k) + \mu_{\text{alto}}(T_k)}{2}
+\end{equation}
+hasta que el corte no cambia. El umbral de Yanni--Horne se calcula según la fórmula del tema 5, con $g_\text{mid}$ el punto medio obtenido por el método iterativo:
+\begin{equation}
+T = g_{\min} + (g_{\max}-g_{\min}) \sum_{g=g_{\min}}^{g_\text{mid}} p(g).
+\end{equation}
+Se suma $g_{\min}$ para expresar el corte como nivel del canal; sin esa suma el corte cae por debajo de casi todos los píxeles. P-tile elige el corte que deja por encima la fracción de fruta esperada, estimada como la fracción media de fruta en las fotos de entrenamiento multiplicada por un peso.
+
+Como la fruta ocupa una parte muy pequeña de la imagen, los cortes de Otsu, Multi-Otsu, iterativo y Yanni--Horne separan sobre todo zonas del follaje. Por eso a todos se les suma un margen elegido en train: un píxel es fruta si $b > t^{*} + \text{margen}$.
+
+\subsubsection*{Umbrales locales}
+
+Niblack y Sauvola comparan cada píxel con la media $m$ y la desviación $s$ de una ventana centrada en él. Estos métodos buscan objetos oscuros, así que se aplican sobre el canal invertido $\hat{c} = 255 - b$, donde la fruta es oscura. Un píxel es candidato si $\hat{c} < T$, con
+\begin{equation}
+T_\text{Niblack} = m - k\,s, \qquad T_\text{Sauvola} = m\left(1 + k\left(\frac{s}{R}-1\right)\right),\; R = 128.
+\end{equation}
+Además se exige $b \geq$ \textit{suelo}, porque en zonas uniformes de follaje la desviación local es muy pequeña y cualquier variación supera el umbral. Antes de usarlos se comprobó con una imagen sintética (una mancha clara sobre fondo uniforme) que aceptan la mancha y rechazan el fondo.
+
+\subsubsection*{Técnicas de regiones}
+
+La histéresis usa dos cortes sobre b. La máscara fuerte ($b \geq$ corte) da semillas fiables y la débil ($b \geq$ corte $-$ margen) da la extensión de cada región. Se conservan las regiones de la máscara débil que contienen al menos un píxel fuerte. El crecimiento desde semillas sigue la misma idea, pero exige además a las semillas una saturación mínima en HSV, para no crecer desde zonas claras sin color.
+
+La división, la unión y la división y unión trabajan sobre el canal b reducido a un cuarto de su tamaño. La división parte en cuatro cualquier bloque cuya desviación típica supere una tolerancia (\textit{quadtree}) hasta llegar a bloques homogéneos. La unión parte de bloques de $8\times8$ y junta los vecinos cuyas medias difieren menos que la tolerancia, con una estructura \textit{union-find} para saber a qué región pertenece cada bloque tras varias fusiones. En las tres, al final se conservan las regiones con b medio por encima del corte.
+
+Watershed parte de la máscara $b \geq$ corte. Las semillas son los píxeles cuya distancia al borde supera una fracción de la distancia máxima de su región, es decir, los centros de los frutos. La inundación de watershed traza la frontera entre frutos que se tocan.
+
+\subsubsection*{Técnicas de agrupamiento}
+
+K-means, Fuzzy C-means y GMM agrupan los píxeles por su color en Lab. Los grupos se ajustan con 512 píxeles tomados al azar de cada foto de entrenamiento, con $k = 3$ o $k = 5$. K-means usa la inicialización \textit{k-means++} de OpenCV. Fuzzy C-means parte de esos centros y los refina con pertenencias difusas, de modo que cada píxel influye en todos los grupos según su distancia. GMM parte también de K-means y ajusta una mezcla de gaussianas con el algoritmo EM, alternando la probabilidad de cada píxel en cada componente y la actualización de pesos, medias y covarianzas.
+
+Falta decidir qué grupos son fruta. Se ordenan los grupos por la proporción de fruta anotada que contienen en las fotos de entrenamiento y se van añadiendo mientras el Dice crece. En test, cada píxel se asigna al centro más cercano (K-means y Fuzzy C-means) o a la gaussiana más probable (GMM). Mean Shift funciona distinto: suaviza la foto con el filtro \textit{mean shift} de OpenCV, que aplana el color dentro de cada zona homogénea, y después aplica el corte de b sobre la imagen suavizada.
+
+\subsubsection*{Técnicas de forma y plantillas}
+
+Hough busca círculos con la transformada de Hough sobre la imagen en gris, suavizada con un filtro gaussiano y reducida a la mitad. Un círculo se acepta si una fracción mínima de sus píxeles tiene color de fruta en HSV. Así se descartan los círculos que la transformada encuentra en el follaje.
+
+Las plantillas multiescala recortan de las fotos de entrenamiento hasta cuatro manzanas anotadas de distintos tamaños. Cada plantilla se busca a tres escalas (0.75, 1 y 1.4) con correlación normalizada, y en cada máximo local que supera un umbral se marca la silueta de la manzana de la plantilla. MSER busca regiones estables sobre el canal b, es decir, regiones que apenas cambian al mover el umbral, y conserva las que tienen b medio por encima del corte.
+
+\subsection{Ajuste y selección}
+\label{sec:ajustep1}
+
+El ajuste se hace en dos pasos. Primero se eligen el corte de b y los parámetros de la limpieza común con una búsqueda por coordenadas. Se ajusta un parámetro cada vez, en el orden corte de b, apertura, cierre, área mínima y dilatación. Para cada valor del parámetro se mide el Dice en validación cruzada con los demás fijos, y el mejor valor queda fijado antes de pasar al siguiente. Así se evalúan 17 configuraciones en lugar de las 360 de una rejilla completa. La búsqueda por coordenadas puede no encontrar el óptimo global si los parámetros interactúan mucho, pero las curvas de sensibilidad son suaves y no hay indicios de ello. Este primer paso usa la máscara $b \geq$ corte, la técnica más sencilla. Después, con la limpieza fijada, se prueban varias configuraciones de cada técnica (entre 1 y 9 según la técnica) y se elige la mejor de cada una. Los valores probados aparecen en la Tabla~\ref{tab:parametros} junto a los del Pipeline 2.
+
+La Figura~\ref{fig:tecnicas} resume la comparación. Gana \textit{Lab a o b}, con un Dice en validación cruzada de 0.557 y la configuración $b \geq 188$ o $a \geq 140$. La segunda es Mean Shift, con 0.467. La diferencia emparejada entre ambas es de +0.090 [0.055, 0.128], así que el intervalo favorece claramente a \textit{Lab a o b}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{05_p1_tecnicas_cv.png}
+\caption{Dice medio por foto en validación cruzada de cada técnica del Pipeline 1 con su mejor configuración, coloreada por familia.}
+\label{fig:tecnicas}
+\end{figure}
+
+El resultado tiene una lectura sencilla. Las técnicas que solo miran el canal b (umbrales, regiones y agrupamientos sobre b) no pueden ver la fruta roja. Las mejores de ellas quedan entre 0.43 y 0.47, una franja estrecha, porque todas acaban marcando casi los mismos píxeles amarillos. \textit{Lab a o b} es la única técnica general que acepta también la señal roja. Las técnicas que no usan color, como Otsu sobre gris (0.182) o Hough (0.115), quedan al final: la forma redonda y la luminosidad no bastan para distinguir una manzana de una hoja iluminada.
+
+% ===============================================================
+\section{Pipeline 2: detección por color}
+\label{sec:p2}
+% ===============================================================
+
+El Pipeline 2 responde a la orden del robot en tres etapas:
+
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Etapa 1 · Señal amarilla y limpieza.} Se marcan los píxeles con b alto (fruta amarilla o verde amarillenta) y se aplica la limpieza morfológica.
+  \item \textbf{Etapa 2 · Señal roja.} Se añaden los píxeles con a alto, se limpia la unión y cada región se asigna a rojas o a verdes.
+  \item \textbf{Etapa 3 · Clasificador de regiones.} Cada región se describe con rasgos y un clasificador decide si es fruta o fondo. El clasificador no cambia el color asignado en la Etapa 2.
+\end{enumerate}
+
+Si el operador indica que el árbol solo tiene fruta verde (\code{escena='solo\_verdes'}), la Etapa 2 se omite. Por defecto (\code{escena=None}) se buscan siempre los dos colores.
+
+\subsection{Etapas 1 y 2: señales de color}
+
+Sea $C = \{b \geq t_b\} \cup \{a \geq t_a\}$ el conjunto de píxeles candidatos. Tras limpiar $C$, cada región conexa $\Omega$ se asigna a \code{rojas} si al menos la mitad de sus píxeles candidatos tiene señal roja:
+\begin{equation}
+\Omega \in \text{rojas} \iff \big|\Omega \cap \{a \geq t_a\}\big| \;\geq\; 0.5\, \big|\Omega \cap C\big|.
+\end{equation}
+El resto de regiones se asigna a \code{verdes}. Esta fracción de 0.5 no se ajusta, porque las máscaras anotadas no indican el color de cada manzana y no hay forma de medir si la asignación es correcta.
+
+Los cortes y la limpieza se eligen con la misma búsqueda por coordenadas que en el Pipeline 1, pero midiendo el Dice de toda la fruta sobre la unión de las dos señales y sin usar la escena. La Tabla~\ref{tab:parametros} compara los valores elegidos en los dos pipelines.
+
+\begin{table}[H]
+\centering
+\caption{Dice en validación cruzada para cada valor probado y valor elegido en cada pipeline. El corte de a solo se ajusta en el Pipeline 2; en el Pipeline 1 lo fija la rejilla de \textit{Lab a o b}.}
+\label{tab:parametros}
+\small
+\begin{tabular}{@{}lllc@{}}
+\toprule
+Pipeline & Parámetro & Dice CV por valor & Elegido \\
+\midrule
+\multirow{5}{*}{Pipeline 1} & Corte b & 170: 0.258 · 180: 0.457 · 190: 0.445 · 200: 0.329 & 180 \\
+ & Apertura & 1: 0.449 · 3: 0.457 & 3 \\
+ & Cierre & 3: 0.458 · 7: 0.457 · 11: 0.455 & 3 \\
+ & Área mínima (px) & 40: 0.449 · 100: 0.458 · 180: 0.459 & 180 \\
+ & Dilatación & 1: 0.456 · 3: 0.459 · 5: 0.451 · 7: 0.440 & 3 \\
+\midrule
+\multirow{6}{*}{Pipeline 2} & Corte b & 170: 0.276 · 180: 0.502 · 190: 0.558 · 200: 0.473 & 190 \\
+ & Corte a & 134: 0.550 · 140: 0.558 · 146: 0.538 · 152: 0.515 & 140 \\
+ & Cierre & 3: 0.558 · 7: 0.567 · 11: 0.576 & 11 \\
+ & Área mínima (px) & 40: 0.579 · 100: 0.586 · 180: 0.576 & 100 \\
+ & Dilatación & 1: 0.566 · 3: 0.586 · 5: 0.593 · 7: 0.588 & 5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+El Pipeline 2 queda con $b \geq 190$, $a \geq 140$ ($a - 128 = 12$ en la escala centrada), cierre 11, área mínima de 100 píxeles y dilatación 5. La diferencia con el Pipeline 1 está en la limpieza. La del Pipeline 1 se ajustó sobre la señal amarilla sola, que produce regiones compactas y necesita poco cierre. La del Pipeline 2 se ajustó sobre la unión de las dos señales. Sobre la unión, el Dice crece con el cierre (0.558 con 3 y 0.576 con 11), lo que indica que la señal roja deja regiones más fragmentadas y que un cierre mayor (11 frente a 3) y una dilatación mayor (5 frente a 3) las unen en frutos completos. Las curvas de sensibilidad son suaves alrededor del valor elegido, salvo en los cortes de color, donde pasar de 190 a 170 en b hunde el Dice de 0.558 a 0.276.
+
+La Figura~\ref{fig:etapas} muestra el efecto de la señal roja sobre una foto mixta de train. La Etapa 1 casi no encuentra la fruta anaranjada y la Etapa 2 la recupera.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{09_p2_etapas_en_una_foto.png}
+\caption{De izquierda a derecha: foto mixta de train, Etapa 1 (solo señal amarilla), Etapa 2 con el color asignado a cada región, fruta anotada y mapa de errores de la Etapa 2.}
+\label{fig:etapas}
+\end{figure}
+
+La dilatación tiene un coste que conviene medir. La Tabla~\ref{tab:dilatacion} muestra que al aumentarla sube el recall, porque se recupera el borde del fruto, pero el Dice deja de mejorar a partir de 5 y crecen las regiones que engloban dos o más manzanas anotadas, lo que empeora el conteo. Se eligió 5 porque maximiza el Dice, que es la métrica principal, sabiendo que penaliza algo el conteo.
+
+\begin{table}[H]
+\centering
+\caption{Efecto de la dilatación en el Pipeline 2 (validación cruzada en train).}
+\label{tab:dilatacion}
+\small
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+Dilatación & Dice & Recall & Conteo: error & Conteo: sesgo & Regiones con fusiones \\
+\midrule
+1 & 0.566 & 0.546 & 20.40 & $-$11.30 & 4.39 \\
+3 & 0.586 & 0.606 & 20.53 & $-$11.51 & 4.54 \\
+\textbf{5} & \textbf{0.593} & 0.672 & 20.74 & $-$11.88 & 4.73 \\
+7 & 0.588 & 0.710 & 21.00 & $-$12.40 & 4.95 \\
+9 & 0.574 & 0.747 & 21.51 & $-$13.25 & 5.16 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Etapa 3: clasificador de regiones}
+
+La Etapa 2 propone regiones con color de fruta, pero muchas son fondo: manzanas de los árboles del fondo, hojas muy iluminadas o suelo. La Etapa 3 intenta filtrarlas con un clasificador. Todos los candidatos se entrenan con las mismas regiones, una muestra reproducible de hasta 1500 regiones de las fotos de entrenamiento. Una región se etiqueta como fruta si al menos la mitad de sus píxeles está anotada. La Tabla~\ref{tab:candidatos} resume las representaciones y los clasificadores probados.
+
+\begin{table}[H]
+\centering
+\caption{Candidatos de la Etapa 3.}
+\label{tab:candidatos}
+\small
+\begin{tabularx}{\textwidth}{@{}XX@{}}
+\toprule
+Representación de la región & Clasificadores \\
+\midrule
+Rasgos de región (13): forma (log del área, proporción, ocupación de la caja, circularidad), media y desviación de L, a y b, y contraste de color con un anillo exterior & KNN, árbol de decisión (como ablación del bosque), Random Forest y SVM con núcleo lineal, RBF, polinómico y sigmoide \\
+Rasgos relativos: los mismos sin las medias absolutas de L, a y b & KNN, Random Forest y SVM RBF \\
+HOG, LBP y palabras visuales de SIFT sobre un recorte de $64\times64$ & SVM lineal (HOG), KNN (LBP y SIFT) \\
+Ninguna & \textit{Sin clasificador}: se conservan todas las regiones de la Etapa 2 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Los rasgos de región resumen lo que un observador miraría para decidir si una mancha es una manzana. La forma se mide con el logaritmo del área, la proporción entre el lado corto y el largo de su caja, la fracción de la caja que ocupa la región y la circularidad $4\pi A / P^2$, con $A$ el área y $P$ el perímetro, que vale 1 para un círculo perfecto. El color se mide con la media y la desviación de L, a y b dentro de la región. El contraste es la diferencia entre el color medio de la región y el de un anillo de píxeles de fondo que la rodea, y debería ser alto en una manzana que destaca sobre las hojas.
+
+Los otros tres descriptores trabajan sobre un recorte en gris de $64\times64$ píxeles alrededor de cada región. HOG resume la forma con histogramas de orientación del gradiente en celdas de $8\times8$ píxeles, normalizados por bloques de $2\times2$ celdas, y da un vector de 1764 valores. LBP describe la textura: compara cada píxel con sus ocho vecinos, forma un código binario de 8 bits y cuenta la frecuencia de cada uno de los 256 códigos. Para la bolsa de palabras visuales se calculan descriptores SIFT en nueve puntos fijos del recorte. Con K-means sobre los descriptores de entrenamiento se construye un vocabulario de 24 palabras, y cada región se describe por la frecuencia con la que aparece cada palabra.
+
+Los rasgos se estandarizan antes de clasificar. Las SVM se entrenan resolviendo el problema dual con un algoritmo tipo SMO, con los núcleos
+\begin{equation}
+K_\text{lin}(\mathbf{x},\mathbf{y}) = \mathbf{x}^\top\mathbf{y},\quad
+K_\text{RBF} = e^{-\gamma\|\mathbf{x}-\mathbf{y}\|^2},\quad
+K_\text{pol} = (c + \gamma\,\mathbf{x}^\top\mathbf{y})^2,\quad
+K_\text{sig} = \tanh(c + \gamma\,\mathbf{x}^\top\mathbf{y}),
+\end{equation}
+donde $\gamma$ se divide por el número de rasgos. El árbol y el bosque eligen en cada nodo el rasgo y el corte que más reducen la impureza de Gini; en el bosque, cada nodo solo mira un subconjunto aleatorio de rasgos. KNN busca las $k$ regiones de entrenamiento más cercanas en el espacio de rasgos y acepta la región si al menos un número mínimo de votos de esos vecinos es fruta; tanto $k$ como el número de votos se ajustan. La configuración elegida para KNN fue $k = 5$ con 3 votos.
+
+\subsubsection*{Criterio de selección}
+
+Los hiperparámetros de cada candidato se eligen por validación cruzada de bloques. Para elegir entre candidatos se mide también la \emph{validación entre escenas}: se entrena con las fotos \code{solo\_verdes} y se valida en las \code{mixta}, y al revés. Así se estima si el clasificador sigue funcionando en árboles de otro tipo, que es lo que le ocurrirá al robot en una plantación nueva. Se elige el candidato con mejor \emph{peor caso} entre las dos validaciones. Si varios quedan a menos de 0.01, gana el más sencillo. Este criterio se añadió después de comprobar que parte del test procede de otra plantación, pero solo usa fotos de train.
+
+\begin{table}[H]
+\centering
+\caption{Candidatos de la Etapa 3 con su mejor configuración, ordenados por peor caso.}
+\label{tab:etapa3}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Clasificador & Dice CV & Dice entre escenas & Peor caso \\
+\midrule
+\textbf{Sin clasificador} & 0.593 & 0.593 & \textbf{0.593} \\
+HOG + SVM lineal & 0.564 & 0.456 & 0.456 \\
+LBP + KNN & 0.586 & 0.342 & 0.342 \\
+BoVW-SIFT + KNN & 0.554 & 0.318 & 0.318 \\
+Árbol de decisión (ablación) & 0.642 & 0.123 & 0.123 \\
+SVM polinómico & 0.663 & 0.044 & 0.044 \\
+Random Forest · rasgos relativos & 0.643 & 0.031 & 0.031 \\
+KNN · rasgos relativos & 0.657 & 0.017 & 0.017 \\
+SVM sigmoide & 0.608 & 0.017 & 0.017 \\
+SVM RBF · rasgos relativos & 0.645 & 0.009 & 0.009 \\
+Random Forest & 0.664 & 0.009 & 0.009 \\
+KNN & 0.665 & 0.007 & 0.007 \\
+SVM lineal & 0.625 & 0.005 & 0.005 \\
+SVM RBF & 0.663 & 0.005 & 0.005 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+La Tabla~\ref{tab:etapa3} y la Figura~\ref{fig:clasificadores} muestran el resultado. Los clasificadores sobre rasgos de región mejoran claramente la validación cruzada de bloques: KNN sube de 0.593 a 0.665 y Random Forest a 0.664. Pero en la validación entre escenas todos se hunden por debajo de 0.05. La diferencia entre KNN y \textit{Sin clasificador} entre escenas es de $-$0.587 [$-$0.618, $-$0.553]. Los descriptores de textura y forma (HOG, LBP, SIFT) caen menos, pero ninguno supera a no clasificar. Se selecciona \textit{Sin clasificador}, y el Pipeline 2 final es la Etapa 2.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{12_p2_clasificadores.png}
+\caption{Dice de cada candidato en la validación cruzada de bloques y en la validación entre escenas. La selección usa el menor de los dos.}
+\label{fig:clasificadores}
+\end{figure}
+
+La causa está en las anotaciones. La Tabla~\ref{tab:fraccion} cuenta, para cada escena y cada color asignado, la fracción de regiones candidatas que son fruta. Una región verde es fruta el 89.7\,\% de las veces en las fotos \code{solo\_verdes}, pero solo el 7.0\,\% en las \code{mixta}. En las fotos mixtas casi todo lo amarillo pertenece a los árboles del fondo, que no se anotan. Un clasificador aprende la regla de la escena que ha visto y la aplica al revés en la otra. La Figura~\ref{fig:regiones} lo muestra en el plano (a, b).
+
+\begin{table}[H]
+\centering
+\caption{Regiones candidatas de la Etapa 2 en train y fracción que es fruta, por escena y color asignado.}
+\label{tab:fraccion}
+\small
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Escena estimada & Color asignado & Regiones & Fracción que es fruta \\
+\midrule
+\multirow{2}{*}{\code{mixta}} & roja & 357 & 0.697 \\
+ & verde & 443 & 0.070 \\
+\multirow{2}{*}{\code{solo\_verdes}} & roja & 98 & 0.020 \\
+ & verde & 3681 & 0.897 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{10_p2_regiones_color_por_escena.png}
+\caption{Cada punto es una región candidata de train, situada por su color medio (a, b). En las fotos \code{solo\_verdes} las regiones amarillas son casi siempre fruta; en las \code{mixta}, casi siempre fondo.}
+\label{fig:regiones}
+\end{figure}
+
+Los rasgos relativos se añadieron para comprobar si el problema venía de las medias absolutas de color. Al quitarlas, el clasificador sigue cayendo entre escenas (KNN relativo, 0.017), porque el contraste con el entorno y la forma tampoco distinguen una manzana del árbol de delante de una del fondo. El núcleo sigmoide no siempre cumple las condiciones de un núcleo válido, así que su resultado describe solo la configuración ensayada.
+
+\subsection{¿Qué aporta conocer la escena?}
+
+El Pipeline 2 puede recibir el tipo de escena del operador. Para saber si merece la pena, se repite la validación cruzada con la escena desconocida (se busca siempre rojo) y con la escena estimada (en \code{solo\_verdes} se omite la señal roja). Conocer la escena cambia el Dice en +0.003 [0.002, 0.004]: la diferencia es apreciable pero irrelevante. Solo afecta a las fotos \code{solo\_verdes}, que pasan de 0.685 a 0.689, porque en ellas la señal roja añade algunas regiones de fondo. El Pipeline 2 trabaja por defecto sin ese dato.
+
+% ===============================================================
+\section{Resultados en test}
+\label{sec:test}
+% ===============================================================
+
+El test se procesa una sola vez, con todos los métodos y parámetros fijados en train y con la escena desconocida. Antes, los segmentadores que aprenden de datos se vuelven a entrenar con las 100 fotos de train.
+
+\subsection{Todas las técnicas del Pipeline 1}
+
+La Tabla~\ref{tab:p1test} compara el Dice en validación cruzada de cada técnica con sus métricas en test.
+
+\begin{table}[H]
+\centering
+\caption{Técnicas del Pipeline 1: Dice en validación cruzada y métricas en test.}
+\label{tab:p1test}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Técnica & Dice CV & Dice test & Precisión & Recall & F1 objeto & Fracción marcada \\
+\midrule
+\textbf{Lab a o b} & \textbf{0.557} & \textbf{0.463} & 0.624 & 0.453 & 0.348 & 0.016 \\
+Mean Shift & 0.467 & 0.138 & 0.204 & 0.106 & 0.088 & 0.010 \\
+Lab b · gaussiano & 0.467 & 0.135 & 0.192 & 0.105 & 0.077 & 0.011 \\
+P-tile & 0.464 & 0.137 & 0.121 & 0.173 & 0.084 & 0.055 \\
+Lab b · sin suavizar & 0.463 & 0.134 & 0.196 & 0.104 & 0.073 & 0.010 \\
+Lab b · mediana & 0.459 & 0.135 & 0.189 & 0.107 & 0.079 & 0.011 \\
+Otsu b & 0.450 & 0.136 & 0.148 & 0.153 & 0.079 & 0.045 \\
+Sauvola & 0.438 & 0.070 & 0.174 & 0.044 & 0.034 & 0.005 \\
+Watershed & 0.433 & 0.107 & 0.202 & 0.074 & 0.029 & 0.007 \\
+Multi-Otsu & 0.431 & 0.115 & 0.212 & 0.080 & 0.062 & 0.034 \\
+Umbral iterativo & 0.419 & 0.110 & 0.223 & 0.080 & 0.066 & 0.013 \\
+Niblack & 0.394 & 0.140 & 0.130 & 0.165 & 0.084 & 0.033 \\
+División y unión & 0.393 & 0.090 & 0.193 & 0.059 & 0.034 & 0.006 \\
+División & 0.388 & 0.076 & 0.196 & 0.048 & 0.017 & 0.005 \\
+Histéresis & 0.387 & 0.142 & 0.132 & 0.167 & 0.085 & 0.033 \\
+Yanni--Horne & 0.373 & 0.059 & 0.036 & 0.484 & 0.025 & 0.343 \\
+Lab b · CLAHE & 0.359 & 0.137 & 0.108 & 0.209 & 0.081 & 0.055 \\
+MSER & 0.333 & 0.045 & 0.149 & 0.028 & 0.033 & 0.003 \\
+K-means & 0.327 & 0.110 & 0.113 & 0.121 & 0.050 & 0.023 \\
+Crecimiento desde semillas & 0.323 & 0.130 & 0.101 & 0.210 & 0.077 & 0.061 \\
+GMM con EM & 0.286 & 0.010 & 0.006 & 0.028 & 0.001 & 0.146 \\
+Unión & 0.277 & 0.091 & 0.108 & 0.084 & 0.008 & 0.029 \\
+Fuzzy C-means & 0.256 & 0.090 & 0.063 & 0.182 & 0.030 & 0.063 \\
+Plantillas multiescala & 0.213 & 0.033 & 0.023 & 0.081 & 0.008 & 0.124 \\
+Otsu gris & 0.182 & 0.021 & 0.013 & 0.055 & 0.006 & 0.174 \\
+HSV & 0.128 & 0.022 & 0.012 & 0.344 & 0.000 & 0.411 \\
+Hough & 0.115 & 0.052 & 0.049 & 0.104 & 0.008 & 0.041 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+En test la distancia entre \textit{Lab a o b} y el resto se multiplica. La ganadora pasa de 0.557 a 0.463, mientras que todas las demás caen por debajo de 0.15. El motivo es que el test no tiene fotos \code{solo\_verdes}: todo es fruta anaranjada o roja, que las técnicas basadas solo en b no ven. Yanni--Horne y HSV muestran el caso contrario: marcan de media el 34.3\,\% y el 41.1\,\% de la imagen, cuando la fruta ocupa en torno al 2.7\,\%. Su recall (0.484 y 0.344) se paga con una precisión de 0.036 y 0.012. La Figura~\ref{fig:p1test} resume la comparación.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{16_p1_validacion_y_test.png}
+\caption{Izquierda: Dice de cada técnica del Pipeline 1 en validación cruzada y en test. Derecha: precisión frente a recall en test; el color indica la familia.}
+\label{fig:p1test}
+\end{figure}
+
+\subsection{Etapas del Pipeline 2}
+
+La Tabla~\ref{tab:etapastest} da las métricas de las etapas del Pipeline 2 en test, con la orden \code{ambas}. La Etapa 3 no aplica ningún clasificador, así que coincide con la Etapa 2 y no se repite.
+
+\begin{table}[H]
+\centering
+\caption{Etapas del Pipeline 2 en test (orden \code{ambas}, escena desconocida).}
+\label{tab:etapastest}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Etapa & Dice [IC 95\,\%] & Precisión & Recall & F1 objeto & Conteo: error / sesgo \\
+\midrule
+Etapa 1 · Señal amarilla & 0.079 [0.039, 0.124] & 0.211 & 0.049 & 0.036 & 33.9 / $-$30.6 \\
+Etapa 2 · Señal roja & 0.509 [0.461, 0.557] & 0.551 & 0.586 & 0.363 & 10.5 / $-$4.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Añadir la señal roja cambia el Dice en +0.430 [0.363, 0.498]. Es el cambio más grande de todo el proyecto. La Etapa 1 sola apenas detecta nada en test por la misma razón que las técnicas basadas en b del Pipeline 1.
+
+\subsection{Desglose por grupos del test}
+\label{sec:grupos}
+
+Los dos grupos de test se comportan de forma muy distinta (Tabla~\ref{tab:grupos} y Figura~\ref{fig:grupos}).
+
+\begin{table}[H]
+\centering
+\caption{Dice por grupo de test y color medio de la fruta anotada (Lab de OpenCV). El color se calcula con las máscaras anotadas: sirve para describir los datos y no interviene en ninguna decisión.}
+\label{tab:grupos}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Grupo & Fotos & P1 & P2 · Etapa 1 & P2 · Etapa 2 & L fruta & b fruta & Fracción de fruta \\
+\midrule
+Test A · tipo mixto & 16 & 0.345 & 0.148 & 0.415 & 139.6 & 170.9 & 0.024 \\
+Test B · otra plantación & 14 & 0.599 & 0.000 & 0.616 & 60.9 & 134.1 & 0.030 \\
+\midrule
+Train · \code{mixta} & 34 & -- & -- & 0.416 (CV) & 148.7 & 171.7 & 0.009 \\
+Train · \code{solo\_verdes} & 66 & -- & -- & 0.685 (CV) & 184.0 & 187.1 & 0.060 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+En el grupo A, del mismo tipo que las fotos mixtas de train, el Pipeline 2 obtiene 0.415, igual que en la validación de las mixtas (0.416). Esto indica que la validación cruzada predijo bien el rendimiento en este tipo de árbol. El Dice de este grupo es bajo en parte porque las manzanas de los árboles del fondo, muy visibles, no están anotadas y cuentan como falsos positivos.
+
+En el grupo B la fruta es mucho más oscura: su L medio es 61, frente a 149 y 184 en train. Su b medio (134) queda muy por debajo del corte $b \geq 190$, así que la Etapa 1 no encuentra nada. La señal roja ($a \geq 140$) sí la detecta, y el Pipeline 2 llega a 0.616. La Figura~\ref{fig:colorfruta} muestra que la fruta del grupo B ocupa una zona del plano (L, b) que no aparece en ninguna foto de train. Que los cortes de color funcionen en esa zona sin haberla visto es la mejor prueba de que son robustos.
+
+La validación cruzada media (0.593) es más alta que el test (0.509) porque incluye las fotos \code{solo\_verdes}, las más fáciles (0.685), y el test no tiene ninguna.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\textwidth]{21_test_por_grupo.png}
+\caption{Dice medio en cada grupo de test del Pipeline 1 y de las etapas del Pipeline 2. En el grupo B todo el rendimiento viene de la señal roja.}
+\label{fig:grupos}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.7\textwidth]{23_color_fruta_por_foto.png}
+\caption{Cada foto situada por la luminosidad L y el canal b medios de su fruta anotada. La línea discontinua es el corte de la señal amarilla.}
+\label{fig:colorfruta}
+\end{figure}
+
+\subsection{Comprobación del criterio de la Etapa 3}
+
+En train, el clasificador con mejor Dice en la validación de bloques (KNN) fallaba al cambiar de tipo de árbol y por eso no se eligió. Para comprobar esa decisión, se entrena KNN con las 100 fotos de train y se añade a la Etapa 2. Es solo una comprobación: no cambia el sistema elegido.
+
+\begin{table}[H]
+\centering
+\caption{Dice en test del Pipeline 2 elegido y del mismo pipeline con KNN.}
+\label{tab:knntest}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Grupo & Pipeline 2 elegido & Etapa 2 + KNN \\
+\midrule
+Test A · tipo mixto & 0.415 & 0.454 \\
+Test B · otra plantación & 0.616 & 0.197 \\
+Todo el test & 0.509 & 0.334 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Añadir KNN cambiaría el Dice de test en $-$0.175 [$-$0.258, $-$0.085]. Por grupos, el clasificador mejora un poco el tipo de árbol que conoce (de 0.415 a 0.454) y destroza la plantación nueva (de 0.616 a 0.197). Es justo lo que anticipaba la validación entre escenas, que se hizo solo con fotos de train.
+
+\subsection{Análisis de errores}
+
+La Figura~\ref{fig:galeria} muestra, para cada grupo, la foto mediana y la peor del Pipeline 2, con los mapas de error de los dos pipelines. En el grupo A el error principal es la fruta omitida (azul): manzanas tapadas por hojas o con poco color que no superan ningún corte. En su peor foto (\code{img\_158}) la fruta anotada es escasa y casi todo lo marcado son falsos positivos en el suelo y en los árboles del fondo. En el grupo B aparece una franja de falsos positivos en la base del árbol, que corresponde a manzanas caídas al suelo, y fruta omitida en las zonas de sombra. Los dos pipelines fallan en los mismos sitios; el Pipeline 2 recupera algo más de fruta.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{26_galeria_errores.png}
+\caption{Foto mediana y peor del Pipeline 2 en cada grupo de test, con los errores de los dos pipelines. Verde: acierto; naranja: fondo marcado como fruta; azul: fruta omitida.}
+\label{fig:galeria}
+\end{figure}
+
+% ===============================================================
+\section{Comparación de los dos pipelines}
+\label{sec:comparacion}
+% ===============================================================
+
+\subsection{Diferencias de diseño}
+
+Los dos pipelines terminan usando las mismas señales de color, pero las combinan de forma distinta (Tabla~\ref{tab:diseno}).
+
+\begin{table}[H]
+\centering
+\caption{Diferencias de diseño entre la técnica ganadora del Pipeline 1 y el Pipeline 2 final.}
+\label{tab:diseno}
+\small
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+ & Pipeline 1 · \textit{Lab a o b} & Pipeline 2 · Etapa 2 \\
+\midrule
+Señales & $b \geq 188$ o $a \geq 140$ & $b \geq 190$ o $a \geq 140$ \\
+Limpieza ajustada sobre & Señal amarilla sola, común a las 27 técnicas & Unión de las dos señales \\
+Apertura / cierre & 3 / 3 & 3 / 11 \\
+Área mínima / dilatación & 180 px / 3 & 100 px / 5 \\
+Color de cada región & No & Sí, por fracción de píxeles con señal roja \\
+Órdenes del robot & Solo detecta fruta & \code{verdes}, \code{rojas} o \code{ambas} \\
+Uso de la escena & No & Opcional; por defecto no \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+El Pipeline 1 es un banco de pruebas: fija una limpieza común para comparar técnicas en igualdad de condiciones. Esa limpieza se ajustó con la señal amarilla y luego se aplicó a \textit{Lab a o b} sin reajustarla. El Pipeline 2 ajusta la limpieza para la unión de las dos señales y añade el color de cada región, que es lo que necesita el robot.
+
+\subsection{Resultados}
+
+\begin{table}[H]
+\centering
+\caption{Comparación de los dos pipelines en validación cruzada y en test.}
+\label{tab:comparacion}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Métrica & Pipeline 1 · \textit{Lab a o b} & Pipeline 2 \\
+\midrule
+Dice CV (train) & 0.557 & 0.593 \\
+Dice test [IC 95\,\%] & 0.463 [0.408, 0.518] & \textbf{0.509} [0.461, 0.557] \\
+IoU test & 0.316 & \textbf{0.354} \\
+Precisión test & \textbf{0.624} & 0.551 \\
+Recall test & 0.453 & \textbf{0.586} \\
+F1 por objeto test & 0.348 & \textbf{0.363} \\
+Conteo: error test & 17.6 & \textbf{10.5} \\
+Conteo: sesgo test & $-$14.3 & \textbf{$-$4.0} \\
+Fracción marcada test & 0.016 & 0.023 \\
+Dice test · grupo A & 0.345 & \textbf{0.415} \\
+Dice test · grupo B & 0.599 & \textbf{0.616} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+La diferencia emparejada de Dice en test es de +0.046 [0.028, 0.065] a favor del Pipeline 2. El intervalo no contiene el cero y la media supera el umbral de 0.01, así que la diferencia es apreciable y relevante. La ventaja se mantiene en los dos grupos y también en validación cruzada (0.593 frente a 0.557).
+
+La Tabla~\ref{tab:comparacion} y la Figura~\ref{fig:metricas} muestran de dónde sale la ventaja. El Pipeline 1 es más preciso (0.624 frente a 0.551) porque marca menos imagen (1.6\,\% frente a 2.3\,\%), pero pierde más fruta (recall 0.453 frente a 0.586). La causa más probable es su limpieza: con cierre 3 y dilatación 3, las regiones de la señal roja quedan fragmentadas y algunos fragmentos no llegan al área mínima de 180 píxeles. El Pipeline 2 une esos fragmentos en frutos completos.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{19_test_metricas_p1_p2.png}
+\caption{Media por foto en test de cada métrica de solapamiento y de detección, con su intervalo bootstrap del 95\,\%.}
+\label{fig:metricas}
+\end{figure}
+
+El conteo es donde más se nota la diferencia. El Pipeline 1 cuenta de media 14.3 manzanas menos de las anotadas por foto; el Pipeline 2, 4.0 menos. Es coherente con la explicación anterior: el área mínima de 180 píxeles del Pipeline 1 descarta manzanas pequeñas o muy tapadas que el Pipeline 2, con un mínimo de 100 y más cierre, conserva.
+
+La Figura~\ref{fig:porfoto} compara las dos máscaras foto a foto. El Pipeline 2 gana en 25 de las 30 fotos, así que la ventaja media no viene de unas pocas fotos. Las fotos del grupo B quedan cerca de la diagonal: allí los dos pipelines rinden parecido.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.55\textwidth]{20_test_dice_por_foto.png}
+\caption{Dice por foto de test del Pipeline 1 (horizontal) y del Pipeline 2 (vertical). Los puntos por encima de la diagonal son fotos en las que gana el Pipeline 2.}
+\label{fig:porfoto}
+\end{figure}
+
+En resumen, el Pipeline 1 cumple su papel como comparación: muestra que, entre 27 técnicas del temario, solo las que usan la señal roja sirven para este problema. El Pipeline 2 parte de esa conclusión, ajusta la limpieza a las dos señales y añade el color de cada región. Obtiene mejor Dice, mejor recall y mejor conteo, y además puede obedecer las órdenes del robot.
+
+% ===============================================================
+\section{Mejoras probadas}
+\label{sec:mejoras}
+% ===============================================================
+
+Los resultados dejan dos puntos débiles claros: el conteo, porque varias manzanas cercanas se funden en una región, y los falsos positivos de manzanas reales no anotadas (las de los árboles del fondo y las caídas en el suelo). Se probaron cinco ideas sobre el Pipeline 2 final (Tabla~\ref{tab:ideas}).
+
+\begin{table}[H]
+\centering
+\caption{Ideas probadas para mejorar el Pipeline 2.}
+\label{tab:ideas}
+\small
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+Idea & Problema que ataca & Qué cambia \\
+\midrule
+Watershed & Conteo & Separa frutos dentro de cada región \\
+Filtro por tamaño & Manzanas del fondo & Quita regiones pequeñas (área absoluta o relativa a la mayor de la foto) \\
+Filtro por saturación & Cielo, tronco y suelo & Quita regiones de color apagado \\
+Filtro por posición & Manzanas caídas al suelo & Quita regiones de la franja inferior de la foto \\
+Contar sin tocar la máscara & Conteo & Solo el número: por área típica o tras una erosión \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+El criterio de adopción se fijó antes de mirar los resultados: una idea se adopta si en las 100 fotos de train mejora el Dice en al menos 0.01 con un intervalo que no contenga el cero, o, en el caso del conteo, si reduce el error sin empeorar el Dice. Para cada idea se prueban varios valores de su parámetro y se mira el mejor. Esto favorece a la idea: si ni así mejora, la conclusión es sólida. El test solo se consulta al final como confirmación.
+
+\begin{table}[H]
+\centering
+\caption{Mejor variante de cada idea en train (validación optimista) y su efecto en test. Referencia: Pipeline 2 actual, con Dice 0.593 en train y 0.509 en test.}
+\label{tab:mejoras}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Idea & Mejor variante en train & Dif. Dice train [IC 95\,\%] & Dif. Dice test [IC 95\,\%] \\
+\midrule
+Watershed & semilla 0.3 & $-$0.034 [$-$0.042, $-$0.026] & $-$0.030 [$-$0.043, $-$0.016] \\
+Tamaño & área $\geq$ 200 px & 0.000 [$-$0.001, 0.001] & $-$0.001 [$-$0.004, 0.001] \\
+Saturación & S $\geq$ 100 & +0.001 [0.000, 0.001] & $-$0.011 [$-$0.019, $-$0.004] \\
+Posición & sin el 30--40\,\% inferior & +0.016 [0.004, 0.030] & +0.052 [0.019, 0.086] \\
+\midrule
+Posición (CV anidada) & franja elegida en cada pliegue & +0.002 [$-$0.017, 0.023] & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Watershed.} Con cualquier valor de semilla empeora el Dice (de 0.593 a entre 0.559 y 0.489) y el F1 por objeto (de 0.435 a entre 0.377 y 0.266). El error de conteo solo baja de 20.7 a 18.4 en el mejor caso. Watershed corta también las manzanas que no estaban unidas, sobre todo las tapadas por hojas, cuya forma irregular genera varias semillas. Los trozos ya no coinciden con ninguna manzana anotada.
+
+\paragraph{Filtro por tamaño.} Un mínimo de 200 píxeles o del 5\,\% de la mayor región no cambia nada. A partir de 300 píxeles el Dice baja, y el error de conteo sube de 20.7 a más de 40 porque desaparecen manzanas reales. El área de las regiones que son fruta y de las que no lo son se solapa casi por completo en tamaños pequeños, así que cualquier corte quita a la vez fruta y fondo.
+
+\paragraph{Filtro por saturación.} Ningún mínimo cambia el Dice en más de 0.001. Las zonas apagadas ya las elimina la limpieza, y las que sobreviven son manzanas reales del fondo, con tanta saturación como las de delante.
+
+\paragraph{Filtro por posición.} Es la única idea que parecía funcionar. Quitar el 30\,\% inferior de la foto mejora el Dice de train en +0.016 [0.004, 0.030], por encima del umbral. Pero esa estimación elige la franja y la mide con las mismas fotos. Para comprobarla se hizo una validación cruzada anidada: en cada pliegue se elige la franja solo con las fotos de entrenamiento y se mide en las de validación. Los pliegues eligieron 0.4, 0.4, 0.3, 0.3 y 0.4, y la mejora quedó en +0.002 [$-$0.017, 0.023], que no es apreciable. El desglose explica por qué: en las fotos \code{mixta} el filtro ayuda mucho (+0.109), porque quita manzanas del suelo y de árboles del fondo, pero en las \code{solo\_verdes} perjudica ($-$0.053), porque allí hay manzanas reales colgando en la parte baja. Además, el error de conteo sube de 20.7 a entre 21.8 y 24.6.
+
+En test, la franja del 40\,\% mejora el Dice en +0.052 [0.019, 0.086], porque la plantación B tiene muchas manzanas caídas al suelo. A cambio, el error de conteo sube de 10.5 a 16.6. Como esa ventaja no aparece en la validación anidada, adoptarla sería decidir mirando el test. El filtro depende del encuadre y del tipo de árbol, no de la fruta. Queda como idea para un robot con un encuadre fijo y conocido.
+
+\paragraph{Contar sin tocar la máscara.} Se mantiene la máscara y se estima el número de manzanas de otra forma. La Tabla~\ref{tab:conteo} muestra que contar por área típica (483 píxeles, el área mediana de una manzana anotada en train) cuenta de más, porque las regiones dilatadas y las manzanas del fondo tienen más área de la esperada. La erosión de $9\times9$ reduce un poco el error en train, pero en test lo sube de 10.5 a 11.4, y las erosiones mayores lo disparan porque borran las manzanas pequeñas.
+
+\begin{table}[H]
+\centering
+\caption{Error y sesgo del conteo con cada forma de contar.}
+\label{tab:conteo}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & \multicolumn{2}{c}{Train} & \multicolumn{2}{c}{Test} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Forma de contar & Error & Sesgo & Error & Sesgo \\
+\midrule
+Regiones de la máscara (actual) & 20.74 & $-$11.88 & \textbf{10.53} & $-$4.00 \\
+Por área típica (483 px) & 21.80 & +18.88 & 19.43 & +11.43 \\
+Erosión $5\times5$ & 20.49 & $-$11.41 & 10.60 & $-$3.87 \\
+Erosión $9\times9$ & 19.50 & $-$9.90 & 11.37 & $-$3.03 \\
+Erosión $13\times13$ & 27.30 & $-$24.70 & 18.37 & $-$17.03 \\
+Erosión $17\times17$ & 36.71 & $-$36.39 & 26.37 & $-$26.37 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+La Figura~\ref{fig:mejoras} reúne todas las variantes de máscara probadas en train. Aun con la evaluación optimista, solo el filtro por posición sale de la banda de relevancia, y la validación anidada muestra que esa ventaja no se mantiene. El Pipeline 2 final se queda sin cambios.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{29_mejoras_resumen_ajuste.png}
+\caption{Diferencia de Dice en train de cada variante frente al Pipeline 2 actual, con su intervalo bootstrap. La banda gris marca el umbral de relevancia ($\pm$0.01).}
+\label{fig:mejoras}
+\end{figure}
+
+% ===============================================================
+\section{Órdenes del robot}
+\label{sec:ordenes}
+% ===============================================================
+
+El Pipeline 2 devuelve la máscara que pide el robot. La Figura~\ref{fig:ordenes} muestra fotos de test en las que el propio pipeline encuentra regiones de los dos colores, con las salidas de las órdenes \code{verdes}, \code{rojas} y \code{ambas}. Para cada foto se comprueba que $\text{verdes} \cup \text{rojas} = \text{ambas}$ y que $\text{verdes} \cap \text{rojas} = \emptyset$. La exactitud de cada orden por separado no se puede medir, porque las máscaras anotadas no indican el color de cada manzana.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{30_ordenes_robot.png}
+\caption{Salidas del Pipeline 2 con cada orden sobre fotos de test. Las regiones verdes se dibujan en verde y las rojas en rojo.}
+\label{fig:ordenes}
+\end{figure}
+
+Por último, la Figura~\ref{fig:nueva} usa las dos interfaces, \code{pipeline\_general} y \code{pipeline\_color}, sobre una imagen sintética creada fuera de los datos: fondo verde oscuro, una manzana amarilla y una roja. El Pipeline 1 detecta las dos manzanas sin distinguir color. El Pipeline 2 entrega solo la amarilla con la orden \code{verdes}, solo la roja con \code{rojas} y las dos con \code{ambas}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{31_uso_pipelines_imagen_nueva.png}
+\caption{Uso de los dos pipelines sobre una imagen sintética. Bajo cada máscara se indica cuántas regiones se han encontrado.}
+\label{fig:nueva}
+\end{figure}
+
+% ===============================================================
+\section{Conclusiones}
+\label{sec:conclusiones}
+% ===============================================================
+
+En este proyecto se han construido y comparado dos sistemas clásicos para localizar manzanas en el árbol. Todas las decisiones se han tomado con validación cruzada por bloques sobre las 100 fotos de train, y el test de 30 fotos se ha evaluado una sola vez al final.
+
+El Pipeline 2 es el mejor de los dos sistemas. En test obtiene un Dice de 0.509 frente a 0.463 del Pipeline 1, con una diferencia emparejada de +0.046 [0.028, 0.065] que es apreciable y relevante. También mejora el recall, el F1 por objeto y, sobre todo, el conteo, con un error de 10.5 manzanas por foto frente a 17.6. Además asigna un color a cada región, que es lo que le permite obedecer las órdenes \code{verdes}, \code{rojas} y \code{ambas} del robot. Los dos pipelines usan las mismas señales de color. La ventaja del Pipeline 2 viene de ajustar la limpieza a la unión de las dos señales en lugar de a la señal amarilla sola.
+
+La decisión que más ha aportado es añadir la señal roja en el canal a. Pasar de la Etapa 1 a la Etapa 2 sube el Dice de test en +0.430. El Pipeline 1 confirma la misma idea desde otro ángulo: de las 27 técnicas del temario, la única que usa la señal roja (\textit{Lab a o b}) es también la única que supera 0.15 de Dice en test. Las técnicas basadas solo en el canal b funcionan bien con la fruta amarillo-verdosa, pero el test no tiene ninguna foto de ese tipo.
+
+El resultado más instructivo es el de la Etapa 3. Los clasificadores de regiones mejoran claramente la validación cruzada de bloques, con KNN llegando a 0.665, pero ninguno resiste el cambio de tipo de árbol: al validar entre escenas, KNN cae a 0.007. La causa está en las anotaciones. En los árboles de fruta verde, una región amarilla es casi siempre fruta, y en los de fruta roja es casi siempre una manzana de un árbol del fondo que no se anota. Un clasificador aprende la regla de la escena que ha visto y la aplica al revés en la otra. La validación entre escenas, hecha solo con fotos de train, anticipó este fallo, y el test lo confirmó: añadir KNN habría restado 0.175 de Dice, con una caída de 0.616 a 0.197 en la plantación nueva.
+
+Los cortes de color, en cambio, sí generalizan. En el grupo B del test, de otra plantación y con fruta mucho más oscura que cualquier foto de train, el Pipeline 2 obtiene 0.616. En el grupo A obtiene 0.415, el mismo valor que en la validación de las fotos mixtas (0.416), lo que indica que el protocolo de validación estimó bien el rendimiento real. Indicar al sistema el tipo de escena cambia el Dice en solo +0.003, así que el Pipeline 2 trabaja por defecto sin ese dato.
+
+Por último, ninguna de las cinco mejoras probadas para el conteo y los falsos positivos supera el criterio de adopción. Watershed trocea manzanas que no estaban unidas, los filtros por tamaño y saturación no distinguen las manzanas del fondo de las de delante, y las formas alternativas de contar no reducen el error de forma fiable. El filtro por posición parecía mejorar en train, pero la validación cruzada anidada lo deja en +0.002 [$-$0.017, 0.023]: ayuda en los árboles de fruta roja y perjudica en los de fruta verde. Que una mejora aparente desaparezca al validarla correctamente es otro motivo para mantener el protocolo estricto que se ha seguido en todo el proyecto.
+
+\subsection{Limitaciones}
+
+La principal limitación viene de las propias anotaciones. Las máscaras distinguen fruta y fondo, pero no el color de cada manzana, así que las órdenes \code{verdes} y \code{rojas} solo se pueden comprobar visualmente, y una región que contenga frutos de los dos colores recibe un único color. Además, las máscaras solo marcan las manzanas del árbol de delante. Las de los árboles del fondo y las caídas al suelo cuentan como errores aunque sean manzanas reales, y parte del Dice perdido se debe a esto y no a fallos de detección.
+
+También hay limitaciones en el protocolo. Las etiquetas de escena de train se han asignado de forma visual. No hay identificadores de árbol, de modo que los bloques de fotos consecutivas reducen el parecido entre entrenamiento y validación, pero no lo eliminan, y el bootstrap por fotos puede dar intervalos algo optimistas. Por último, el conteo sigue siendo el punto más débil del sistema: las manzanas que se tocan se funden en una sola región y el Pipeline 2 cuenta de media 4 manzanas menos por foto de las que hay.
+
+\appendix
+
+% ===============================================================
+\section{Enlace al repositorio}
+% ===============================================================
+
+El código fuente del proyecto, con el notebook \code{proyecto\_final\_manzanas.ipynb}, las figuras y las instrucciones de ejecución, está disponible en:
+\url{https://github.com/alp121-ua/Proyecto-Final-Vision-Por-Computador}
+
+% ===============================================================
+\section{Declaración de uso de herramientas de IA}
+% ===============================================================
+
+\begin{description}[leftmargin=0pt,style=nextline]
+  \item[Herramientas utilizadas: ] \textit{Claude (Anthropic), en su versión con acceso a archivos y ejecución de código.}
+  \item[Finalidad del uso:] \textit{ Revisar el notebook y detectar errores e incoherencias. Implementación incial de la documentación del código. También se ha usado para revisión del la memoria Latex}
+  \item[Indicaciones o instrucciones proporcionadas:] \textit{Se le ha proporcionado el notebook y la memoria en formato Latex. Se le ha pedido que revise el código y la documentación, detecte errores e incoherencias, y sugiera mejoras.}
+  \item[Uso del contenido generado:] \textit{El contenido generado por la herramienta de IA se ha utilizado para mejorar la calidad del código y la documentación, así como para detectar errores e incoherencias. Se ha revisado y editado el contenido generado para asegurar su precisión y relevancia.}
+  \item[Revisión y edición:] \textit{El contenido generado por la herramienta de IA ha sido revisado y editado para asegurar que el proyecto mantenga su precisión, relevancia y coherencia con el resto del trabajo.}
+  \item[Limitaciones y consideraciones éticas:] \textit{Se reconoce que las herramientas de IA pueden tener limitaciones y sesgos. Se ha tenido cuidado de no depender exclusivamente de la herramienta de IA para la toma de decisiones críticas y se ha verificado la información proporcionada por la herramienta.}
+\end{description}
+
+\end{document}
